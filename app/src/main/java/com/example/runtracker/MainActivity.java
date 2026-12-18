@@ -10,6 +10,8 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.location.Location;
+import android.location.LocationListener;
 import android.location.LocationManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -45,6 +47,26 @@ public class MainActivity extends Activity {
     private TextView histTitle;
     private String shownRuns = null;
     private int lastStatus = TrackerService.IDLE;
+
+    // GPS "warm-up": listen for fixes while idle so the signal is locked before the run starts
+    private LocationManager lm;
+    private boolean warming = false, askedPermission = false, pendingStart = false;
+    private String idleGps = "Getting GPS signal…";
+    private int idleGpsState = 0; // 0 searching, 1 good, 2 off/denied
+    private final LocationListener warmListener = new LocationListener() {
+        @Override public void onLocationChanged(Location loc) {
+            float acc = loc.hasAccuracy() ? loc.getAccuracy() : 99f;
+            if (acc <= TrackerService.MAX_ACCURACY_M) {
+                idleGps = "GPS ready (±" + Math.round(acc) + " m)"; idleGpsState = 1;
+            } else {
+                idleGps = "Getting GPS signal… (±" + Math.round(acc) + " m)"; idleGpsState = 0;
+            }
+        }
+        @Override public void onStatusChanged(String p, int s, Bundle e) {}
+        @Override public void onProviderEnabled(String p) { idleGps = "Getting GPS signal…"; idleGpsState = 0; }
+        @Override public void onProviderDisabled(String p) { idleGps = "Location is off – turn it on"; idleGpsState = 2; }
+    };
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable ticker = new Runnable() {
         @Override public void run() { refresh(); handler.postDelayed(this, 500); }
@@ -53,14 +75,62 @@ public class MainActivity extends Activity {
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = getSharedPreferences("run", MODE_PRIVATE);
+        lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
         km = prefs.getBoolean("km", true);
         getWindow().setStatusBarColor(BG);
         getWindow().setNavigationBarColor(BG);
         buildUi();
     }
 
-    @Override protected void onResume() { super.onResume(); handler.post(ticker); }
-    @Override protected void onPause() { handler.removeCallbacks(ticker); super.onPause(); }
+    @Override protected void onResume() {
+        super.onResume();
+        handler.post(ticker);
+        if (!hasLocationPermission()) {
+            if (!askedPermission) { askedPermission = true; requestLocationPermissions(); }
+            idleGps = "Allow location to find GPS"; idleGpsState = 2;
+        } else {
+            startWarmup();
+        }
+    }
+
+    @Override protected void onPause() {
+        handler.removeCallbacks(ticker);
+        stopWarmup();
+        super.onPause();
+    }
+
+    private boolean hasLocationPermission() {
+        return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestLocationPermissions() {
+        List<String> p = new ArrayList<>();
+        p.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        p.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        if (Build.VERSION.SDK_INT >= 33) p.add(Manifest.permission.POST_NOTIFICATIONS);
+        requestPermissions(p.toArray(new String[0]), 1);
+    }
+
+    private void startWarmup() {
+        if (warming || TrackerService.status != TrackerService.IDLE || !hasLocationPermission()) return;
+        try {
+            if (!lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                idleGps = "Location is off – turn it on"; idleGpsState = 2;
+            } else {
+                idleGps = "Getting GPS signal…"; idleGpsState = 0;
+            }
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, warmListener, Looper.getMainLooper());
+            warming = true;
+        } catch (SecurityException e) {
+            idleGps = "Allow location to find GPS"; idleGpsState = 2;
+        }
+    }
+
+    private void stopWarmup() {
+        if (!warming) return;
+        try { lm.removeUpdates(warmListener); } catch (Exception ignored) {}
+        warming = false;
+    }
 
     // ---------- UI construction ----------
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
@@ -183,15 +253,11 @@ public class MainActivity extends Activity {
     // ---------- actions ----------
     private void onStartTapped() {
         tvMsg.setText("");
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            List<String> p = new ArrayList<>();
-            p.add(Manifest.permission.ACCESS_FINE_LOCATION);
-            p.add(Manifest.permission.ACCESS_COARSE_LOCATION);
-            if (Build.VERSION.SDK_INT >= 33) p.add(Manifest.permission.POST_NOTIFICATIONS);
-            requestPermissions(p.toArray(new String[0]), 1);
+        if (!hasLocationPermission()) {
+            pendingStart = true;
+            requestLocationPermissions();
             return;
         }
-        LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
         if (!lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
             tvMsg.setText("Location is off. Turn it on in Quick Settings, then tap Start.");
             return;
@@ -201,9 +267,13 @@ public class MainActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
         super.onRequestPermissionsResult(code, perms, results);
-        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
-            onStartTapped();
+        boolean start = pendingStart;
+        pendingStart = false;
+        if (hasLocationPermission()) {
+            startWarmup();                 // begin finding GPS right away
+            if (start) onStartTapped();    // only auto-start if the user had tapped Start
         } else {
+            idleGps = "Allow location to find GPS"; idleGpsState = 2;
             tvMsg.setText("Precise location permission is needed to measure distance.");
         }
     }
@@ -243,9 +313,15 @@ public class MainActivity extends Activity {
         tvPace.setText(fmtPace(dist, ms));
         tvPaceLbl.setText("AVG PACE /" + u.toUpperCase(Locale.US));
         btnUnit.setText(u);
-        tvGps.setText(TrackerService.gpsText);
-        tvGps.setTextColor(TrackerService.gpsText.startsWith("GPS good") ? GREEN
-                : st == TrackerService.IDLE ? MUTED : AMBER);
+        if (st == TrackerService.IDLE) {
+            startWarmup();   // no-op if already listening; also recovers after a run finishes
+            tvGps.setText(idleGps);
+            tvGps.setTextColor(idleGpsState == 1 ? GREEN : idleGpsState == 2 ? RED : AMBER);
+        } else {
+            stopWarmup();    // the tracking service now owns the GPS
+            tvGps.setText(TrackerService.gpsText);
+            tvGps.setTextColor(TrackerService.gpsText.startsWith("GPS good") ? GREEN : AMBER);
+        }
 
         btnStart.setVisibility(st == TrackerService.IDLE ? View.VISIBLE : View.GONE);
         btnPause.setVisibility(st == TrackerService.RUNNING ? View.VISIBLE : View.GONE);
